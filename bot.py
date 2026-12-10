@@ -32,6 +32,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 BSKY_API = "https://bsky.social/xrpc"
 STATE_FILE = Path(__file__).parent / "state.json"
@@ -69,11 +71,29 @@ def save_state(state):
     STATE_FILE.write_text(json.dumps(state, indent=1), encoding="utf-8")
 
 
+def make_session():
+    """HTTP session that retries transient failures instead of crashing.
+
+    Telegram's and Bluesky's edges occasionally reset connections mid-run
+    (ConnectionResetError 104); retry those and 5xx with backoff. 429 is
+    handled separately where needed so Telegram's retry_after is honored.
+    """
+    session = requests.Session()
+    retry = Retry(
+        total=5, connect=5, read=3, backoff_factor=2,
+        status_forcelist=(500, 502, 503, 504),
+        allowed_methods=None,  # retry POSTs too
+    )
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    return session
+
+
 # ---------------------------------------------------------------- Bluesky ---
 
 class Bluesky:
     def __init__(self, handle, app_password):
-        resp = requests.post(
+        self.session = make_session()
+        resp = self.session.post(
             f"{BSKY_API}/com.atproto.server.createSession",
             json={"identifier": handle, "password": app_password},
             timeout=30,
@@ -89,7 +109,7 @@ class Bluesky:
         self.headers = {"Authorization": f"Bearer {data['accessJwt']}"}
 
     def timeline(self):
-        resp = requests.get(
+        resp = self.session.get(
             f"{BSKY_API}/app.bsky.feed.getTimeline",
             params={"limit": TIMELINE_LIMIT},
             headers=self.headers,
@@ -100,7 +120,7 @@ class Bluesky:
 
     def _create_record(self, collection, subject_uri, subject_cid):
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        resp = requests.post(
+        resp = self.session.post(
             f"{BSKY_API}/com.atproto.repo.createRecord",
             headers=self.headers,
             json={
@@ -138,13 +158,14 @@ class Telegram:
     def __init__(self, token, chat_id):
         self.base = f"https://api.telegram.org/bot{token}"
         self.chat_id = chat_id
+        self.session = make_session()
 
     def _call(self, method, payload):
-        resp = requests.post(f"{self.base}/{method}", json=payload, timeout=60)
+        resp = self.session.post(f"{self.base}/{method}", json=payload, timeout=60)
         if resp.status_code == 429:
             retry = resp.json().get("parameters", {}).get("retry_after", 30)
             time.sleep(retry + 1)
-            resp = requests.post(f"{self.base}/{method}", json=payload, timeout=60)
+            resp = self.session.post(f"{self.base}/{method}", json=payload, timeout=60)
         if resp.status_code in (400, 401, 403, 404) and method == "sendMessage":
             sys.exit(f"Telegram {method} failed ({resp.status_code}): {resp.text}\n"
                      "Common causes: TELEGRAM_CHAT_ID is wrong (public channels use "
